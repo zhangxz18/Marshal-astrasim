@@ -14,6 +14,7 @@ LICENSE file in the root directory of this source tree.
 #include <json/json.hpp>
 
 #include <iostream>
+#include <set>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -24,6 +25,118 @@ using json = nlohmann::json;
 
 typedef ChakraProtoMsg::NodeType ChakraNodeType;
 typedef ChakraProtoMsg::CollectiveCommType ChakraCollectiveCommType;
+
+namespace {
+
+bool IsCollectiveNode(const std::shared_ptr<ETFeederNode>& node) {
+    return node->type() == ChakraNodeType::COMM_COLL_NODE;
+}
+
+int GetCollectiveGroupId(const std::shared_ptr<ETFeederNode>& node) {
+    std::string group_name = node->pg_name<std::string>("");
+    if (group_name.empty()) {
+        return 0;
+    }
+    return std::stoi(group_name);
+}
+
+std::vector<int> GetCollectiveParticipants(Workload* workload,
+                                           int group_id) {
+    std::vector<int> participants;
+    if (group_id == 0) {
+        for (size_t i = 0; i < Sys::all_sys.size(); i++) {
+            if (Sys::all_sys[i] != nullptr &&
+                Sys::all_sys[i]->workload != nullptr) {
+                participants.push_back(static_cast<int>(i));
+            }
+        }
+        return participants;
+    }
+
+    std::unordered_map<int, CommunicatorGroup*>::const_iterator it =
+        workload->comm_groups.find(group_id);
+    if (it == workload->comm_groups.end() || it->second == nullptr) {
+        return participants;
+    }
+    return it->second->involved_NPUs;
+}
+
+bool HasDependencyFreeNode(Workload* workload, uint64_t node_id) {
+    const auto& dependency_free =
+        workload->et_feeder->getDependancyResolver().get_dependancy_free_nodes();
+    return dependency_free.find(node_id) != dependency_free.end();
+}
+
+bool CollectiveNodeMatches(const std::shared_ptr<ETFeederNode>& candidate,
+                           const std::shared_ptr<ETFeederNode>& reference,
+                           int group_id) {
+    if (!IsCollectiveNode(candidate)) {
+        return false;
+    }
+    if (GetCollectiveGroupId(candidate) != group_id) {
+        return false;
+    }
+    if (candidate->comm_type<uint64_t>() != reference->comm_type<uint64_t>()) {
+        return false;
+    }
+    if (candidate->comm_size<uint64_t>() != reference->comm_size<uint64_t>()) {
+        return false;
+    }
+    return candidate->name() == reference->name();
+}
+
+bool TryIssueCollectiveGroup(Workload* requester,
+                             const std::shared_ptr<ETFeederNode>& node) {
+    int group_id = GetCollectiveGroupId(node);
+    std::vector<int> participants =
+        GetCollectiveParticipants(requester, group_id);
+    if (participants.empty()) {
+        return false;
+    }
+
+    std::vector<std::pair<Workload*, std::shared_ptr<ETFeederNode> > >
+        to_issue;
+    for (std::vector<int>::const_iterator it = participants.begin();
+         it != participants.end(); ++it) {
+        int rank = *it;
+        if (rank < 0 || rank >= static_cast<int>(Sys::all_sys.size()) ||
+            Sys::all_sys[rank] == nullptr ||
+            Sys::all_sys[rank]->workload == nullptr) {
+            return false;
+        }
+
+        Workload* workload = Sys::all_sys[rank]->workload;
+        if (workload->is_finished) {
+            return false;
+        }
+        if (!HasDependencyFreeNode(workload, node->id())) {
+            return false;
+        }
+
+        std::shared_ptr<ETFeederNode> peer_node;
+        try {
+            peer_node = workload->et_feeder->lookupNode(node->id());
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (!CollectiveNodeMatches(peer_node, node, group_id)) {
+            return false;
+        }
+        if (!workload->hw_resource->is_available(peer_node)) {
+            return false;
+        }
+        to_issue.push_back(std::make_pair(workload, peer_node));
+    }
+
+    for (std::vector<std::pair<Workload*, std::shared_ptr<ETFeederNode> > >::
+             iterator it = to_issue.begin();
+         it != to_issue.end(); ++it) {
+        it->first->issue(it->second);
+    }
+    return true;
+}
+
+}  // namespace
 
 Workload::Workload(Sys* sys, string et_filename, string comm_group_filename) {
     string workload_filename = et_filename + "." + to_string(sys->id) + ".et";
@@ -143,6 +256,10 @@ void Workload::issue_dep_free_nodes() {
     }
     for (const auto node_id : dependancy_free_nodes_set) {
         std::shared_ptr<ETFeederNode> node = et_feeder->lookupNode(node_id);
+        if (IsCollectiveNode(node)) {
+            TryIssueCollectiveGroup(this, node);
+            continue;
+        }
         if (hw_resource->is_available(node)) {
             issue(node);
         }

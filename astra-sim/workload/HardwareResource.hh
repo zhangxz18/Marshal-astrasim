@@ -41,6 +41,7 @@ class HardwareResource {
     void release(const std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     bool is_available(
         const std::shared_ptr<Chakra::FeederV3::ETFeederNode> node) const;
+    static uint32_t get_max_in_flight_gpu_comm_ops();
     void report();
 
     std::unordered_set<uint64_t> cpu_ops_node;
